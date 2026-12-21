@@ -12,7 +12,9 @@ class Portal(Protocol):
 
     def download(self, start_year: int, end_year: int) -> None: ...
 
-    def import_data(self, start_year: int, end_year: int) -> None: ...
+    def import_data(
+        self, start_year: int, end_year: int, *, reprocess: bool = False
+    ) -> None: ...
 
 
 PORTALS: dict[str, Portal] = {

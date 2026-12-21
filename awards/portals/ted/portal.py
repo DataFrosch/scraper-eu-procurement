@@ -2,11 +2,13 @@
 
 import logging
 import os
-import requests
 import tarfile
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
+
+import requests
 
 from ...db import (
     get_session,
@@ -61,7 +63,6 @@ def download_package(package_number: int, data_dir: Path = DATA_DIR) -> bool:
     """
     package_url = f"https://ted.europa.eu/packages/daily/{package_number:09d}"
     package_str = f"{package_number:09d}"
-    archive_path = data_dir / f"{package_str}.tar.gz"
     extract_dir = data_dir / package_str
 
     # Skip if already downloaded and extracted
@@ -86,20 +87,26 @@ def download_package(package_number: int, data_dir: Path = DATA_DIR) -> bool:
         logger.error(f"Failed to download package {package_str}: {e}")
         raise
 
-    # Save and extract
-    archive_path.write_bytes(response.content)
-    logger.debug(f"Downloaded {len(response.content)} bytes for package {package_str}")
+    # Stage archive and extraction on the same filesystem, then publish atomically.
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{package_str}.", dir=data_dir) as tmp:
+        staging_dir = Path(tmp)
+        archive_path = staging_dir / f"{package_str}.tar.gz"
+        archive_path.write_bytes(response.content)
+        logger.debug(
+            f"Downloaded {len(response.content)} bytes for package {package_str}"
+        )
 
-    extract_dir.mkdir(exist_ok=True)
-    try:
-        with tarfile.open(archive_path, "r:gz") as tar_file:
-            tar_file.extractall(extract_dir, filter="data")
-    except tarfile.TarError as e:
-        logger.error(f"Failed to extract package {package_str}: {e}")
-        raise
+        staging_extract_dir = staging_dir / "extracted"
+        staging_extract_dir.mkdir()
+        try:
+            with tarfile.open(archive_path, "r:gz") as tar_file:
+                tar_file.extractall(staging_extract_dir, filter="data")
+        except tarfile.TarError as e:
+            logger.error(f"Failed to extract package {package_str}: {e}")
+            raise
 
-    # Clean up archive file
-    archive_path.unlink()
+        staging_extract_dir.replace(extract_dir)
 
     return True
 
@@ -152,10 +159,8 @@ def download_year(year: int, max_issue: int = 300, data_dir: Path = DATA_DIR):
         package_number = get_package_number(year, issue)
 
         # Skip the HTTP fetch for packages already recorded in processed_packages
-        # — that table is populated by *import*, so this only skips packages that
-        # were both downloaded and imported on a prior run (resumable even after
-        # ./data was deleted). A downloaded-but-not-yet-imported package is not
-        # recorded and will be re-downloaded.
+        # — that table is populated only on successful import, even if the
+        # cache is later deleted. Unmarked packages reuse cached data if present.
         if package_number in imported:
             consecutive_404s = 0
             continue
@@ -254,21 +259,19 @@ def import_package(
     return count
 
 
-def import_year(year: int, data_dir: Path = DATA_DIR):
-    """Import awards from all downloaded packages for a year.
-
-    Args:
-        year: The year to import
-        data_dir: Directory where packages are stored
-    """
+def import_year(year: int, data_dir: Path = DATA_DIR, *, reprocess: bool = False):
+    """Import cached packages without a committed marker unless reprocessing."""
     init_db()
 
-    packages = get_downloaded_packages(year, data_dir)
+    downloaded = get_downloaded_packages(year, data_dir)
+    imported = set() if reprocess else get_imported_package_numbers(year)
+    packages = [number for number in downloaded if number not in imported]
+    logger.info(
+        f"Year {year}: Importing {len(packages)} packages; "
+        f"skipping {len(downloaded) - len(packages)} already imported"
+    )
     if not packages:
-        logger.warning(f"No downloaded packages found for year {year}")
         return
-
-    logger.info(f"Importing {len(packages)} packages for year {year}")
 
     total_imported = 0
     with ThreadPoolExecutor() as executor:
@@ -285,6 +288,8 @@ class TEDPortal:
         for y in range(start_year, end_year + 1):
             download_year(y)
 
-    def import_data(self, start_year: int, end_year: int) -> None:
+    def import_data(
+        self, start_year: int, end_year: int, *, reprocess: bool = False
+    ) -> None:
         for y in range(start_year, end_year + 1):
-            import_year(y)
+            import_year(y, reprocess=reprocess)

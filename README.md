@@ -11,14 +11,11 @@ uv sync
 # Start PostgreSQL database
 docker compose up -d
 
-# Download packages for a year (skips already downloaded)
-uv run awards download --start-year 2024
-
-# Import into database
-uv run awards import --start-year 2024
+# Download and import a year (skips already processed packages)
+uv run awards sync --start-year 2024 --end-year 2024
 ```
 
-Both commands accept `--start-year` and `--end-year` for processing year ranges.
+`sync` accepts `--start-year` and `--end-year`; with no year arguments it processes the current UTC year. `download` and `import` remain available as separate steps.
 
 ### Configuration
 
@@ -29,6 +26,34 @@ Environment variables (set in `.env`):
 | `DATABASE_URL` | `postgresql://awards:awards@localhost:5432/awards` | PostgreSQL connection string |
 | `TED_DATA_DIR` | `./data` | Directory for downloaded packages |
 | `LOG_LEVEL` | `INFO` | Logging level |
+
+## Deploying on Dokploy
+
+The root `Dockerfile` builds from `uv.lock` and runs a single private worker (`CMD ["sleep", "infinity"]`). It exposes no ports and needs no domain; Dokploy runs jobs inside the live container.
+
+1. Create an **Application** in Dokploy from this repository using the **Dockerfile** build type ([applications](https://docs.dokploy.com/docs/core/applications), [build types](https://docs.dokploy.com/docs/core/applications/build-type)).
+2. Set `DATABASE_URL` to the existing PostgreSQL instance's internal host and set `TED_DATA_DIR=/data` (optionally `LOG_LEVEL`). Do not add a database service. Mount a named volume at `/data` under **Advanced → Volumes** ([volumes](https://docs.dokploy.com/docs/core/applications/advanced)).
+3. Keep one replica and configure no ports or domains.
+4. Add an **Application Job** under **Schedule Jobs** ([docs](https://docs.dokploy.com/docs/core/schedule-jobs)), for example daily at `0 4 * * *`, with command:
+
+   ```bash
+   awards sync
+   ```
+
+   This sequentially downloads and imports missing packages for the current UTC year. Run the same command manually in Dokploy for the first run.
+
+**Verify before scheduling:** the app creates missing tables but does not migrate an existing schema. Take and restore-test a database backup first, and validate the deployment against staging before pointing it at production.
+
+**Backfill and reprocess:** run these as manual Dokploy Application Jobs or container commands:
+
+```bash
+awards sync --start-year 2024 --end-year 2024
+awards import --reprocess --start-year 2024 --end-year 2024
+```
+
+Both accept `--portal` (for example `--portal ted`). A PostgreSQL advisory lock rejects overlapping scheduled and manual scraper commands against the same database.
+
+Each package gets a `processed_packages` marker in the same transaction as its notices. `awards sync` skips marked packages and retries unmarked ones. If an older database has notices but no package markers, the first run may revisit those packages to populate the table; existing `doc_id`s are still skipped. `import --reprocess` reparses cached packages in the selected years, but does not overwrite existing notices.
 
 ## Database
 

@@ -2,15 +2,20 @@
 Tests for portals/ted/portal.py — TED Europa download and import logic.
 """
 
-import pytest
-import tempfile
 import tarfile
+import tempfile
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pytest
+import requests
+from click.testing import CliRunner
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from awards.db import get_imported_package_numbers, try_scraper_lock
+from awards.main import cli
 from awards.portals.ted import (
     download_package,
     get_package_files,
@@ -20,7 +25,9 @@ from awards.portals.ted import (
     import_year,
 )
 from awards.models import Base
+from awards.portals.ted import portal
 
+AWARD_XML = Path(__file__).parent / "fixtures" / "eforms_ubl_2025.xml"
 TEST_DATABASE_URL = "postgresql://awards:awards@localhost:5433/awards_test"
 
 
@@ -109,9 +116,6 @@ class TestDownloadPackage:
     def test_404_returns_false(self, temp_data_dir):
         """Test that 404 returns False."""
         package_number = 202400001
-
-        import requests
-
         mock_response = Mock()
         mock_response.status_code = 404
         mock_response.raise_for_status.side_effect = requests.HTTPError(
@@ -132,6 +136,58 @@ class TestDownloadPackage:
         with patch("requests.get", return_value=mock_response):
             with pytest.raises(Exception, match="500 Server Error"):
                 download_package(package_number, temp_data_dir)
+
+    def test_partial_extraction_failure_leaves_no_output_and_retries(
+        self, temp_data_dir
+    ):
+        """Test that failed extraction publishes nothing and a retry succeeds."""
+        package_number = 202400001
+        extract_dir = temp_data_dir / "202400001"
+        extract_dir.mkdir()
+
+        tar_path = temp_data_dir / "test.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tar:
+            xml_file = temp_data_dir / "temp_test.xml"
+            xml_file.write_text("<test/>")
+            tar.add(xml_file, arcname="test.xml")
+            xml_file.unlink()
+        tar_data = tar_path.read_bytes()
+        tar_path.unlink()
+
+        mock_response = Mock()
+        mock_response.content = tar_data
+        mock_response.raise_for_status = Mock()
+
+        original_extractall = tarfile.TarFile.extractall
+        calls = {"count": 0}
+
+        def flaky_extractall(self_tar, path, *args, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                (Path(path) / "partial.xml").write_text("<partial/>")
+                raise tarfile.TarError("Simulated partial extraction failure")
+            return original_extractall(self_tar, path, *args, **kwargs)
+
+        with (
+            patch("requests.get", return_value=mock_response) as mock_get,
+            patch.object(tarfile.TarFile, "extractall", flaky_extractall),
+        ):
+            with pytest.raises(
+                tarfile.TarError, match="Simulated partial extraction failure"
+            ):
+                download_package(package_number, temp_data_dir)
+
+            # No partial output in the final location or staging/archive leftovers
+            assert list(extract_dir.iterdir()) == []
+            assert get_package_files(package_number, temp_data_dir) is None
+            assert [p.name for p in temp_data_dir.iterdir()] == ["202400001"]
+
+            # Retry downloads and extracts the complete package
+            assert download_package(package_number, temp_data_dir) is True
+            assert mock_get.call_count == 2
+            files = get_package_files(package_number, temp_data_dir)
+            assert files is not None
+            assert [f.name for f in files] == ["test.xml"]
 
 
 class TestGetPackageFiles:
@@ -347,3 +403,96 @@ class TestImportYear:
             import_year(2024, temp_data_dir)
 
         assert imported_packages == [202400001, 202400002, 202400003]
+
+    def test_failed_import_rolls_back_document_and_marker(self, test_db, temp_data_dir):
+        package = temp_data_dir / "202500001"
+        package.mkdir()
+        (package / "award.xml").write_bytes(AWARD_XML.read_bytes())
+        record_package = portal.record_package
+
+        def fail_after_recording(session, package_number):
+            record_package(session, package_number)
+            raise RuntimeError("import interrupted")
+
+        with patch.object(portal, "record_package", side_effect=fail_after_recording):
+            with pytest.raises(RuntimeError, match="import interrupted"):
+                import_year(2025, temp_data_dir)
+
+        assert get_imported_package_numbers(2025) == set()
+        with test_db.connect() as conn:
+            assert conn.scalar(text("SELECT count(*) FROM documents")) == 0
+
+        import_year(2025, temp_data_dir)
+        assert get_imported_package_numbers(2025) == {202500001}
+
+
+def test_sync_only_downloads_and_parses_unmarked_packages(test_db, temp_data_dir):
+    archive = temp_data_dir / "fixture.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(AWARD_XML, arcname="award.xml")
+    payload = archive.read_bytes()
+    archive.unlink()
+
+    response = Mock(content=payload)
+    not_found = Mock(status_code=404)
+    not_found.raise_for_status.side_effect = requests.HTTPError(response=not_found)
+    args = ["--start-year", "2025", "--end-year", "2025"]
+    runner = CliRunner()
+
+    with (
+        patch.object(
+            portal,
+            "download_year",
+            partial(download_year, data_dir=temp_data_dir, max_issue=2),
+        ),
+        patch.object(
+            portal, "import_year", partial(import_year, data_dir=temp_data_dir)
+        ),
+        patch.object(portal, "import_package", wraps=portal.import_package) as parse,
+        patch.object(
+            portal.requests, "get", side_effect=[response, not_found, response]
+        ) as get,
+    ):
+        first = runner.invoke(cli, ["sync", *args])
+        assert first.exit_code == 0, first.exception
+        assert get_imported_package_numbers(2025) == {202500001}
+        parse.reset_mock()
+        get.reset_mock()
+
+        second = runner.invoke(cli, ["sync", *args])
+        assert second.exit_code == 0, second.exception
+        assert get_imported_package_numbers(2025) == {202500001, 202500002}
+        get.assert_called_once_with(
+            "https://ted.europa.eu/packages/daily/202500002", timeout=30
+        )
+        assert [call.args[0] for call in parse.call_args_list] == [202500002]
+        parse.reset_mock()
+        get.reset_mock()
+
+        third = runner.invoke(cli, ["sync", *args])
+        assert third.exit_code == 0, third.exception
+        parse.assert_not_called()
+        get.assert_not_called()
+
+        manual = runner.invoke(cli, ["import", "--reprocess", *args])
+        assert manual.exit_code == 0, manual.exception
+        assert [call.args[0] for call in parse.call_args_list] == [202500001, 202500002]
+
+    with test_db.connect() as conn:
+        assert conn.scalar(text("SELECT count(*) FROM documents")) == 1
+        assert conn.scalar(text("SELECT count(*) FROM awards_adjusted")) > 0
+
+
+def test_cli_lock_prevents_overlapping_runs_and_releases_on_error(test_db):
+    runner = CliRunner()
+    with pytest.raises(RuntimeError, match="run interrupted"):
+        with try_scraper_lock() as acquired:
+            assert acquired
+            for args in (["sync"], ["import", "--start-year", "2025"]):
+                blocked = runner.invoke(cli, args)
+                assert blocked.exit_code == 1
+                assert "Another scraper command is already running" in blocked.output
+            raise RuntimeError("run interrupted")
+
+    with try_scraper_lock() as acquired:
+        assert acquired

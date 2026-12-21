@@ -119,6 +119,20 @@ def init_db(eng=None) -> None:
 
 
 @contextmanager
+def try_scraper_lock():
+    """Hold the database-wide CLI lock for the duration of a scraper run."""
+    with engine.connect() as conn:
+        # A session lock survives commits. Closing the physical connection
+        # releases it instead of leaving it held by a pooled connection.
+        conn.detach()
+        acquired = conn.scalar(
+            sa_text("SELECT pg_try_advisory_lock(:key)"), {"key": 0x617761726473}
+        )
+        conn.commit()
+        yield acquired
+
+
+@contextmanager
 def get_session() -> Session:
     """Get database session as context manager."""
     session = SessionLocal()
